@@ -1,6 +1,6 @@
 # ZLT X17U: live platform and storage layout notes
 
-Read-only field notes from one running ZLT X17U. They record the Linux view of the device's software, memory, filesystems, NAND partitions, and mounts. Values below are observations from this unit at one point in time; firmware updates and hardware revisions may change them.
+Read-only field notes from running ZLT X17U units. They record the Linux view of the device's software, memory, filesystems, NAND partitions, UBI volumes, and mounts. Two observations are preserved here: the original 2026-09-20 snapshot of firmware `4.1.25` (kernel `5.15.185`), and a 2026-12-17 comparison capture from a newer build (kernel `5.15.206`). The later differences are summarized in [2026-11 build comparison](#2026-11-build-comparison-captured-2026-12-17); the sections below otherwise describe the original `4.1.25` snapshot. Firmware updates and hardware revisions may change these values.
 
 ## Device and firmware identity
 
@@ -21,6 +21,57 @@ The firmware's `/system/version` identifies the unit as **ZLT X17U**, `real_devi
 | Distribution codename | `dunfell` |
 
 `/system/version` also reports `Ubuntu 18.04.6 LTS`, while `/etc/os-release` identifies a `unisoc-tiny` Dunfell image. These are different vendor reporting fields; the image should not be described simply as an ordinary Ubuntu installation.
+
+## 2026-11 build comparison (captured 2026-12-17)
+
+A second read-only shell capture from a newer X17U build was collected on 2026-12-17. The supplied output did not include `/system/version`, so the newer vendor firmware string was not recorded; the kernel build date identifies the image.
+
+| Field | Original snapshot | Newer build |
+| --- | --- | --- |
+| Kernel | `5.15.185 #1 SMP PREEMPT Tue Jan 27 10:30:01 UTC 2026` | `5.15.206 #1 SMP PREEMPT Sat Nov 7 12:14:56 UTC 2026` |
+| Hostname / architecture | `uis8520-1h31-nand` / `aarch64` | unchanged |
+| Vendor firmware string | `4.1.25`, build `2026-01-27_18:03` | not captured |
+| MTD partitions | 13 partitions, 128 KiB erase size | unchanged |
+| UBI volume count / IDs / names | 29 volumes, IDs 0-28 | unchanged |
+| Mount points | 10 UBIFS mounts plus overlays | unchanged |
+
+### UBI geometry and volume-size rebalance
+
+The newer capture reported a single UBI device, `ubi0`, attached to `mtd_num=12` (`ubipac`), with 3,970 physical eraseblocks, 0 bad PEBs, 80 PEBs reserved for bad-block handling, 131,072-byte PEBs, 126,976-byte LEBs, and 2,048-byte minimum I/O. All 29 volume names and IDs were unchanged, but the reserved sizes were rebalanced:
+
+| Volume IDs | Volume(s) | Earlier 4.1.25 build | Newer build | Change |
+| --- | --- | --- | --- | --- |
+| 0, 1 | `userconfig`, `userconfig_bak` | 42 LEBs / 5,332,992 bytes each | 83 LEBs / 10,539,008 bytes each | +41 LEBs each |
+| 2, 3, 4, 5 | `productinfo`, `productinfo_bak`, `wificalibration`, `wificalibration_bak` | 25 LEBs / 3,174,400 bytes each | 42 LEBs / 5,332,992 bytes each | +17 LEBs each |
+| 28 | `lcm_data` | 1,589 LEBs / 201,764,864 bytes | 1,439 LEBs / 182,718,464 bytes | -150 LEBs |
+
+All other UBI volumes kept the same reserved LEB counts. The changes balance to zero net LEBs: capacity moved from `lcm_data` into the configuration, product-information, and calibration volumes.
+
+The newer boot log shows the UBIFS filesystems inside some enlarged volumes still reporting the older UBIFS maximum LEB counts (for example, `userconfig` reports a maximum of 42 LEBs while its UBI volume now has 83 LEBs). The resize is therefore visible at the UBI volume level; the contained UBIFS filesystems were not observed to have expanded during that boot. Backup and restore tooling must use the new volume extents rather than assuming the 4.1.25 sizes.
+
+### Verified root and dm-verity changes
+
+The root construction is unchanged: `/dev/dm-0` is a read-only SquashFS root verified through `/dev/ubiblock_system` from the named `system` UBI volume (`ubi0:24`), and the `system` volume remains 496 LEBs / 62,980,096 bytes. The dm-verity parameters inside the image changed:
+
+| Field | Earlier 4.1.25 build | Newer build |
+| --- | ---: | ---: |
+| dm-verity target sectors | 77,320 | 73,848 |
+| Protected data bytes | 39,587,840 | 37,810,176 |
+| Data/hash blocks | 9,665 | 9,231 |
+| FEC start / blocks | 9,750 / 9,750 | 9,313 / 9,313 |
+
+The verified root image shrank by 1,777,664 bytes (about 1.69 MiB; 434 4-KiB blocks). The root hash changed and the salt remained the same; the actual hashes are intentionally omitted here. As with the original snapshot, this is a read-only observation and does not establish a safe method for replacing the verified root image.
+
+### New boot-log observations
+
+The newer filtered kernel log recorded:
+
+- `ubi0` first tried to attach `mtd11` (`dumpstatus`), failed with error `-22` / `layout volume was not found`, and then attached `mtd12` (`ubipac`). This matches the previously noted `ubi.mtd=11` versus `ubi.mtd=ubipac` mismatch and is not necessarily a regression.
+- `squashfs: Unknown parameter 'remount'`.
+- The UBI block layer reported `can't open volume on system_a` / `system_b`, then created `ubiblock_system` from `ubi0:24(system)`; the root still mounted successfully.
+- Each mounted UBIFS volume reported `recovery needed` followed by `recovery completed` and mounted successfully.
+
+No earlier dmesg baseline was available for comparison, so these messages are recorded as observations rather than proven new regressions.
 
 ## Memory snapshot
 
@@ -105,6 +156,7 @@ cat /system/version
 cat /proc/cmdline
 cat /proc/mtd
 cat /proc/partitions
+ubininfo -a
 cat /proc/filesystems
 df -h
 mount
@@ -118,9 +170,9 @@ These commands inspect the running filesystem and kernel's exported metadata. Th
 
 ## Scope and confidence
 
-This is a single-device snapshot collected on 2026-09-20. Firmware identity, MTD table, mount layout, capacity, memory, and CPU fields are directly observed. The explanation of overlay storage follows the mount output. NAND geometry beyond the MTD partition and erase-size fields, physical flash health, bad-block counts, UBI wear, and the `ubi.mtd` numbering mismatch were not established here.
+The original snapshot was collected on 2026-09-20; the comparison capture was collected on 2026-12-17. For the original snapshot, firmware identity, MTD table, mount layout, capacity, memory, and CPU fields were directly observed. The explanation of overlay storage follows the mount output. The `ubi.mtd` numbering mismatch was unresolved there.
 
-No native partition read or write operation, firmware extraction, erase, flash, or configuration change was performed for this report. No firmware dumps or personal/device-specific identifiers are included.
+The 2026-12-17 capture adds the newer kernel build, confirmation that the MTD table and mount layout were unchanged, UBI geometry and per-volume reserved sizes, and filtered boot-log messages. It did not include `/system/version`, `df`, memory, or CPU metadata, so the newer vendor firmware string and those fields remain unrecorded. No native partition read or write operation, firmware extraction, erase, flash, or configuration change was performed for either report. No firmware dumps or personal/device-specific identifiers are included.
 
 ## Safety note
 
